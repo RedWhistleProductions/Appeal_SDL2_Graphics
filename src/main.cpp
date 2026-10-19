@@ -1,3 +1,5 @@
+#include "../../src/Animations.h"
+#include <chrono>
 #ifdef __MINGW32__
     #include "SDL2/SDL.h"
     #include "SDL2/SDL_image.h"
@@ -103,18 +105,14 @@ struct Mesh_Material
     SDL_Color Diffuse = {120, 220, 170, 255};
 };
 
-struct Asset_State
+struct Asset_State : public Bananas::Part
 {
     std::string File;
     std::string Texture;
     std::string Shader;
     std::string Mesh;
     std::vector<Asset_State> Parts;
-    float X = 0.0f;
-    float Y = 0.0f;
-    float Z = 0.0f;
     float Yaw = 0.0f;
-    float Pitch = 0.0f;
     float Roll = 0.0f;
     float Scale_X = 1.0f;
     float Scale_Y = 1.0f;
@@ -1168,6 +1166,7 @@ void Destroy_GL_Resources()
         Destroy_Texture(Item.second);
     }
     Textures.clear();
+    for(auto &Item : Assets) { Item.second.Animation_Player.reset(); Item.second.Pasted = false; }
 
     for(auto &Mesh_Item : Meshes)
     {
@@ -3121,6 +3120,12 @@ extern "C" void Add_Full_Screen_Window(std::string Name, int Monitor)
     }
 }
 
+extern "C" void Set_Window_Title(std::string Name, std::string Title)
+{
+    Window_State *State = Find_Window(Name);
+    if(State != nullptr) SDL_SetWindowTitle(State->Window, Title.c_str());
+}
+
 extern "C" void Delete_Window(std::string Name)
 {
     auto It = Windows.find(Name);
@@ -3443,8 +3448,91 @@ extern "C" void Free_Asset(std::string Name)
     }
 }
 
+
+// Animation sheets are cached as whole textures; each asset owns its player.
+extern "C" bool Load_Animation(std::string Name, std::string Animation, std::string File,
+                                int Width, int Height, int First, int Count)
+{
+    if(Name.empty() || Animation.empty() || Width <= 0 || Height <= 0 || First < 0 || Count <= 0)
+        return false;
+    Window_State *Window = Render_Window();
+    if(!Window || !Ensure_SDL()) return false;
+    std::string Full_File = Normalize_Path(Graphics_Path + "Sprites/" + File);
+    std::string Key = "Animation:" + Full_File;
+    auto Existing = Textures.find(Key);
+    bool New_Texture = Existing == Textures.end();
+    Texture_State &Sheet = Textures[Key];
+    if(!Sheet.Texture) {
+        SDL_GL_MakeCurrent(Window->Window, Window->GL_Context);
+        Sheet.File = Full_File;
+        Sheet.Texture = Load_GL_Texture_File(Full_File, &Sheet.Width, &Sheet.Height);
+        if(!Sheet.Texture) { Textures.erase(Key); return false; }
+        glBindTexture(GL_TEXTURE_2D, Sheet.Texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    auto Found = Assets.find(Name);
+    auto Player = Found == Assets.end() ? nullptr :
+        std::dynamic_pointer_cast<Bananas::Animations_2D>(Found->second.Animation_Player);
+    if(!Player) Player = std::make_shared<Bananas::Animations_2D>();
+    if(!Player->Load(Animation, Key, Sheet.Width, Sheet.Height, Width, Height, First, Count)) {
+        if(New_Texture) { Destroy_Texture(Sheet); Textures.erase(Key); }
+        return false;
+    }
+    Assets[Name].Animation_Player = Player;
+    return true;
+}
+
+Bananas::Animations* Find_Animations(const std::string& Name)
+{
+    auto It = Assets.find(Name);
+    return It == Assets.end() ? nullptr : It->second.Animation_Player.get();
+}
+extern "C" bool Set_Animation(std::string Name, std::string Animation)
+{
+    auto Player = Find_Animations(Name);
+    return Player && Player->Select(Animation);
+}
+extern "C" void Reset_Animation(std::string Name)
+{
+    auto Player = Find_Animations(Name);
+    if(Player) Player->Reset();
+}
+extern "C" bool Set_Animation_FPS(std::string Name, std::string Animation, float FPS)
+{
+    auto Player = Find_Animations(Name);
+    return Player && Player->Set_FPS(Animation, FPS);
+}
+extern "C" bool Set_Animation_Mode(std::string Name, std::string Animation, std::string Mode)
+{
+    auto Player = Find_Animations(Name);
+    return Player && Player->Set_Mode(Animation, Mode);
+}
+extern "C" int Animation_Frame(std::string Name)
+{
+    auto Player = Find_Animations(Name);
+    return Player ? Player->Frame_Index() : -1;
+}
+extern "C" std::string Current_Animation(std::string Name)
+{
+    auto Player = Find_Animations(Name);
+    return Player ? Player->Current_Name() : "";
+}
+extern "C" void Rotate(std::string Name, float Turn, float Tilt, float Pitch)
+{
+    auto &Asset = Assets[Name];
+    Asset.Rotate(Turn, Tilt, Pitch);
+    Asset.Yaw = Turn;
+    Asset.Roll = Tilt;
+}
+extern "C" void Paste(std::string Name, int X, int Y, int Z)
+{
+    Assets[Name].Paste(X, Y, Z);
+}
+
 extern "C" void Set_Texture(std::string Name, std::string Texture)
 {
+    Assets[Name].Animation_Player.reset();
     Assets[Name].Texture = Texture;
 }
 
@@ -4174,6 +4262,10 @@ extern "C" void Debug(bool Enable)
 
 extern "C" void Render()
 {
+    static std::uint64_t Cycle = 0;
+    ++Cycle;
+    const double Animation_Time = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     for(auto &Item : Windows)
     {
         Window_State &State = Item.second;
@@ -4223,7 +4315,13 @@ extern "C" void Render()
         for(auto &Asset_Item : Assets)
         {
             Asset_State &Asset = Asset_Item.second;
-            auto Texture_It = Textures.find(Asset.Texture);
+            const Bananas::Animation_Frame *Frame = nullptr;
+            if(Asset.Animation_Player) {
+                if(!Asset.Pasted) continue;
+                Asset.Animation_Player->Set_Render_Context(Animation_Time, Target_FPS, Cycle);
+                Frame = Asset.Paste();
+            }
+            auto Texture_It = Textures.find(Frame ? Frame->Graphic : Asset.Texture);
             if(Texture_It != Textures.end() && Texture_It->second.Texture != 0)
             {
                 Set_2D_Projection(State);
@@ -4232,18 +4330,24 @@ extern "C" void Render()
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D, Texture_It->second.Texture);
                 glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-                float Width = Texture_It->second.Width * Asset.Scale_X;
-                float Height = Texture_It->second.Height * Asset.Scale_Y;
+                float Width = (Frame ? Frame->Width : Texture_It->second.Width) * Asset.Scale_X;
+                float Height = (Frame ? Frame->Height : Texture_It->second.Height) * Asset.Scale_Y;
                 float X = Asset.X;
                 float Y = Asset.Y;
                 glPushMatrix();
                 glTranslatef(X + Width * 0.5f, Y + Height * 0.5f, 0.0f);
                 glRotatef(Asset.Roll, 0.0f, 0.0f, 1.0f);
+                const float TW = static_cast<float>(Texture_It->second.Width);
+                const float TH = static_cast<float>(Texture_It->second.Height);
+                const float U0 = Frame ? Frame->X / TW : 0.0f;
+                const float V0 = Frame ? Frame->Y / TH : 0.0f;
+                const float U1 = Frame ? (Frame->X + Frame->Width) / TW : 1.0f;
+                const float V1 = Frame ? (Frame->Y + Frame->Height) / TH : 1.0f;
                 glBegin(GL_QUADS);
-                    glTexCoord2f(0.0f, 0.0f); glVertex2f(-Width * 0.5f, -Height * 0.5f);
-                    glTexCoord2f(1.0f, 0.0f); glVertex2f(Width * 0.5f, -Height * 0.5f);
-                    glTexCoord2f(1.0f, 1.0f); glVertex2f(Width * 0.5f, Height * 0.5f);
-                    glTexCoord2f(0.0f, 1.0f); glVertex2f(-Width * 0.5f, Height * 0.5f);
+                    glTexCoord2f(U0, V0); glVertex2f(-Width * 0.5f, -Height * 0.5f);
+                    glTexCoord2f(U1, V0); glVertex2f(Width * 0.5f, -Height * 0.5f);
+                    glTexCoord2f(U1, V1); glVertex2f(Width * 0.5f, Height * 0.5f);
+                    glTexCoord2f(U0, V1); glVertex2f(-Width * 0.5f, Height * 0.5f);
                 glEnd();
                 glPopMatrix();
                 glEnable(GL_DEPTH_TEST);

@@ -8,3 +8,9 @@ This repository was separated from the Appeal beta development tree. Its build a
 
 Generated binaries and intermediate objects are intentionally excluded from version control.
 
+
+## Sprite-sheet animations
+
+See [the module animation reference](../Docs/Animations.md) for Load_Animation,
+selection, timing, Rotate, and Paste. Build within the Graphics module checkout;
+the plugin uses the shared animation classes in ../src/Animations.h.

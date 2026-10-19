@@ -60,6 +60,8 @@ $(OBJ_DIR)/plugin/%.o: $(SRC_DIR)/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
+$(OBJ_DIR)/plugin/main.o: ../src/Animations.h ../src/Named_List.h ../src/Base_List.h
+
 $(OBJ_DIR)/imgui/%.o: $(IMGUI_DIR)/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
