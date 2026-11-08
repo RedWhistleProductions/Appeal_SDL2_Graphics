@@ -1,4 +1,4 @@
-PLUGIN_NAME := Appeal_SDL2_Graphics
+PLUGIN_NAME := Appeal_SDL2_Legacy_OpenGL_Graphics
 SRC_DIR := src
 OBJ_ROOT := obj
 CXX ?= g++
@@ -56,13 +56,13 @@ endif
 $(TARGET): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(OBJ_DIR)/plugin/%.o: $(SRC_DIR)/%.cpp
+$(OBJ_DIR)/plugin/%.o: $(SRC_DIR)/%.cpp $(wildcard src/*.h ../src/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/plugin/main.o: ../src/Animations.h ../src/Named_List.h ../src/Base_List.h
 
-$(OBJ_DIR)/imgui/%.o: $(IMGUI_DIR)/%.cpp
+$(OBJ_DIR)/imgui/%.o: $(IMGUI_DIR)/%.cpp $(wildcard src/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 

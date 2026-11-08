@@ -1,5 +1,7 @@
 #include "../../src/Animations.h"
 #include <chrono>
+#include "imgui_internal.h"
+#include <stdexcept>
 #ifdef __MINGW32__
     #include "SDL2/SDL.h"
     #include "SDL2/SDL_image.h"
@@ -74,6 +76,7 @@ struct Window_State
     int View_W = 0;
     int View_H = 0;
     bool Custom_Viewport = false;
+    GLuint Editor_Texture = 0, Editor_FBO = 0;
     bool Perspective = true;
     float Fovy = 45.0f;
     float Near = 0.1f;
@@ -107,6 +110,9 @@ struct Mesh_Material
 
 struct Asset_State : public Bananas::Part
 {
+    int Draw_Order = 0;
+    bool Pixel_Rect = false;
+    int Pixel_Width = 0, Pixel_Height = 0;
     std::string File;
     std::string Texture;
     std::string Shader;
@@ -179,6 +185,7 @@ struct GUI_Command
     float Float_Max = 0.0f;
     float Float_Value = 0.0f;
     float Float_Step = 0.0f;
+    int Image_X = 0, Image_Y = 0, Image_W = 0, Image_H = 0, Image_Size = 0;
 };
 
 struct GUI_File_Picker_State
@@ -199,6 +206,11 @@ struct GUI_Music_Picker_State
 {
     GUI_File_Picker_State Picker;
     std::string Selected_Title;
+    bool Recursive = false;
+    struct Song { std::string Title, File; };
+    std::vector<Song> Library;
+    std::string Library_Root;
+    bool Library_Ready = false;
 };
 
 struct Playlist_Item
@@ -239,6 +251,14 @@ std::map<std::string, int> GUI_Slider_Values;
 std::map<std::string, bool> GUI_Slider_Changed;
 std::map<std::string, float> GUI_Float_Values;
 std::map<std::string, bool> GUI_Float_Changed_Values;
+struct Editor_Text_Style
+{
+    std::string File;
+    int Size=13,R=230,G=230,B=230;
+    ImFont *Font=nullptr;
+};
+std::map<std::string,Editor_Text_Style> Editor_Text_Styles;
+bool Editor_Fonts_Dirty=false;
 std::map<std::string, std::string> GUI_Text_Values;
 std::map<std::string, bool> GUI_Text_Changed_Values;
 std::map<std::string, int> GUI_Int_Values;
@@ -251,6 +271,11 @@ std::map<std::string, bool> GUI_Checkbox_Changed_Values;
 std::map<std::string, GUI_File_Picker_State> GUI_File_Pickers;
 std::map<std::string, GUI_Music_Picker_State> GUI_Music_Pickers;
 std::map<std::string, GUI_Playlist_State> GUI_Playlists;
+std::map<std::string, bool> GUI_Window_Closed;
+struct Window_Functions { std::string Close, Open; };
+std::map<std::string, Window_Functions> GUI_Window_Functions;
+void Run_Window_Function(const std::string &Name, bool Opening);
+
 std::map<std::string, std::string> Music_Title_Cache;
 std::map<std::string, std::string> GUI_Button_Functions;
 std::map<std::string, std::string> GUI_Slider_Functions;
@@ -268,6 +293,46 @@ bool TTF_Ready = false;
 bool ImGui_Ready = false;
 bool GUI_Visible = false;
 bool GUI_Docking_Enabled = true;
+bool GUI_Editor_Mode = false;
+bool Editor_Layout_Checked = false;
+bool Editor_Reset_Layout = false;
+std::string Editor_Ini_Path;
+std::string Editor_Last_Focus;
+struct Viewport_Grid { int Columns=0, Rows=0, Source=-1; };
+std::map<std::string, Viewport_Grid> Viewport_Grids;
+struct Viewport_Input { int Drop_Cell=-1, Drop_Source=-2; int X=-1, Y=-1, Left=0, Right=0, Middle=0, Wheel=0, Hovered=0, Origin_X=0, Origin_Y=0, Width=0, Height=0; };
+std::map<std::string, Viewport_Input> Viewport_Inputs;
+PFNGLGENFRAMEBUFFERSPROC Editor_Gen_FBO = nullptr;
+PFNGLBINDFRAMEBUFFERPROC Editor_Bind_FBO = nullptr;
+PFNGLFRAMEBUFFERTEXTURE2DPROC Editor_Attach_Texture = nullptr;
+PFNGLCHECKFRAMEBUFFERSTATUSPROC Editor_Check_FBO = nullptr;
+PFNGLDELETEFRAMEBUFFERSPROC Editor_Delete_FBO = nullptr;
+void Ensure_Editor_Target(Window_State &State)
+{
+    if(!Editor_Gen_FBO) {
+        Editor_Gen_FBO = reinterpret_cast<PFNGLGENFRAMEBUFFERSPROC>(SDL_GL_GetProcAddress("glGenFramebuffers"));
+        Editor_Bind_FBO = reinterpret_cast<PFNGLBINDFRAMEBUFFERPROC>(SDL_GL_GetProcAddress("glBindFramebuffer"));
+        Editor_Attach_Texture = reinterpret_cast<PFNGLFRAMEBUFFERTEXTURE2DPROC>(SDL_GL_GetProcAddress("glFramebufferTexture2D"));
+        Editor_Check_FBO = reinterpret_cast<PFNGLCHECKFRAMEBUFFERSTATUSPROC>(SDL_GL_GetProcAddress("glCheckFramebufferStatus"));
+        Editor_Delete_FBO = reinterpret_cast<PFNGLDELETEFRAMEBUFFERSPROC>(SDL_GL_GetProcAddress("glDeleteFramebuffers"));
+    }
+    if(!Editor_Gen_FBO || !Editor_Bind_FBO || !Editor_Attach_Texture || !Editor_Check_FBO || !Editor_Delete_FBO)
+        throw std::runtime_error("Editor viewport requires OpenGL framebuffer support");
+    if(!State.Editor_Texture) {
+        glGenTextures(1, &State.Editor_Texture);
+        glBindTexture(GL_TEXTURE_2D, State.Editor_Texture);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,1400,800,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        Editor_Gen_FBO(1,&State.Editor_FBO);
+        Editor_Bind_FBO(GL_FRAMEBUFFER,State.Editor_FBO);
+        Editor_Attach_Texture(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,State.Editor_Texture,0);
+        if(Editor_Check_FBO(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)
+            throw std::runtime_error("Could not create the editor viewport framebuffer");
+    }
+    Editor_Bind_FBO(GL_FRAMEBUFFER,State.Editor_FBO);
+}
+
 bool DEBUG = false;
 
 extern "C" void Delete_Window(std::string Name);
@@ -570,6 +635,10 @@ void Destroy_Window(Window_State &State)
 
     if(State.GL_Context != nullptr)
     {
+        SDL_GL_MakeCurrent(State.Window,State.GL_Context);
+        if(State.Editor_Texture) glDeleteTextures(1,&State.Editor_Texture);
+        if(State.Editor_FBO && Editor_Delete_FBO) Editor_Delete_FBO(1,&State.Editor_FBO);
+        State.Editor_Texture=0; State.Editor_FBO=0;
         SDL_GL_DeleteContext(State.GL_Context);
         State.GL_Context = nullptr;
     }
@@ -1213,16 +1282,113 @@ bool Ensure_ImGui(Window_State &Window)
     return true;
 }
 
+bool GUI_Input_Enabled()
+{
+    const char *Focus = SDL_GetHint("APPEAL_INPUT_FOCUS");
+    return GUI_Editor_Mode || Focus == nullptr || std::string(Focus) == "GUI";
+}
+
+void Apply_GUI_Input_Focus()
+{
+    if(!ImGui_Ready) return;
+    auto &IO = ImGui::GetIO();
+    const bool Enabled = GUI_Input_Enabled();
+    if(IO.AppAcceptingEvents != Enabled)
+    {
+        IO.ClearEventsQueue();
+        IO.ClearInputKeys();
+        IO.ClearInputMouse();
+        IO.SetAppAcceptingEvents(Enabled);
+    }
+    if(Enabled)
+    {
+        IO.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+        IO.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    }
+    else
+    {
+        IO.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        IO.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+    }
+}
+
 void Begin_ImGui_Frame(Window_State &Window)
 {
     if(!Ensure_ImGui(Window)) return;
+    Apply_GUI_Input_Focus();
+    if(Editor_Fonts_Dirty)
+    {
+        // Atlas changes are deferred until the previous ImGui frame has ended.
+        auto &IO=ImGui::GetIO();
+        ImGui_ImplOpenGL2_DestroyFontsTexture();
+        IO.FontDefault=nullptr;
+        IO.Fonts->Clear();
+        IO.FontDefault=IO.Fonts->AddFontDefault();
+        for(auto &Entry:Editor_Text_Styles)
+        {
+            auto &Style=Entry.second;
+            ImFontConfig Config;Config.SizePixels=static_cast<float>(Style.Size);
+            Style.Font=Style.File.empty()?IO.Fonts->AddFontDefault(&Config):
+                IO.Fonts->AddFontFromFileTTF(Style.File.c_str(),static_cast<float>(Style.Size));
+            if(!Style.Font) Style.Font=IO.FontDefault;
+        }
+        IO.Fonts->Build();
+        Editor_Fonts_Dirty=false;
+    }
 
     ImGui_ImplOpenGL2_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
-    if(GUI_Visible && GUI_Docking_Enabled)
+    if(GUI_Editor_Mode && GUI_Visible && GUI_Input_Enabled() && ImGui::BeginMainMenuBar()) {
+        if(ImGui::BeginMenu("Windows")) {
+            for(auto &Entry : GUI_Window_Closed) {
+                if(ImGui::MenuItem(Entry.first.c_str(),nullptr,!Entry.second)) {
+                    Entry.second=!Entry.second;
+                    Run_Window_Function(Entry.first,!Entry.second);
+                }
+            }
+            ImGui::Separator();
+            if(ImGui::MenuItem("Restore all windows")) {
+                for(auto &Entry : GUI_Window_Closed) {
+                    const bool Was_Closed=Entry.second;Entry.second=false;
+                    if(Was_Closed) Run_Window_Function(Entry.first,true);
+                }
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndMainMenuBar();
+    }
+    if(GUI_Visible && GUI_Input_Enabled() && GUI_Docking_Enabled)
     {
-        ImGui::DockSpaceOverViewport();
+        const ImGuiID Dock = ImGui::DockSpaceOverViewport();
+        if(GUI_Editor_Mode && (!Editor_Layout_Checked || Editor_Reset_Layout)) {
+            auto *Node = ImGui::DockBuilderGetNode(Dock);
+            const bool Has_Saved_Layout = Node && Node->IsSplitNode();
+            if(Editor_Reset_Layout || !Has_Saved_Layout) {
+                ImGui::DockBuilderRemoveNode(Dock);
+                ImGui::DockBuilderAddNode(Dock, ImGuiDockNodeFlags_DockSpace);
+                ImGui::DockBuilderSetNodeSize(Dock,ImGui::GetMainViewport()->WorkSize);
+                ImGuiID Center=Dock, Left=0, Right=0;
+                ImGui::DockBuilderSplitNode(Center,ImGuiDir_Left,0.15f,&Left,&Center);
+                ImGui::DockBuilderSplitNode(Center,ImGuiDir_Right,0.34f,&Right,&Center);
+                ImGui::DockBuilderDockWindow("Components",Left);
+                ImGui::DockBuilderDockWindow("Editing View",Center);
+                ImGui::DockBuilderDockWindow("Editor Controls",Right);
+                ImGui::DockBuilderDockWindow("Level selection",Left);
+                ImGui::DockBuilderDockWindow("Music Library",Center);
+                ImGui::DockBuilderDockWindow("Playlist Editor",Right);
+                ImGui::DockBuilderFinish(Dock);
+            }
+            Editor_Layout_Checked = true; Editor_Reset_Layout = false;
+        }
+        if(GUI_Editor_Mode) {
+            const char *Hint=SDL_GetHint("APPEAL_INPUT_FOCUS");
+            const std::string Focus=Hint ? Hint : "GUI";
+            if(Focus!=Editor_Last_Focus) {
+                ImGui::SetWindowFocus(Focus=="GUI" ? "Editor Controls" : "Editing View");
+                Editor_Last_Focus=Focus;
+            }
+        }
     }
 }
 
@@ -1883,6 +2049,55 @@ void Draw_Music_Picker(const GUI_Command &Command)
     ImGui::PushID(Command.Name.c_str());
 
     fs::path Root_Path = Picker_Root_Path(State);
+    if(Music_State.Recursive)
+    {
+        if(!Music_State.Library_Ready || Music_State.Library_Root != Root_Path.generic_string())
+        {
+            Music_State.Library.clear();
+            Music_State.Library_Root = Root_Path.generic_string();
+            std::error_code Error;
+            fs::recursive_directory_iterator It(Root_Path, fs::directory_options::skip_permission_denied, Error), End;
+            while(It != End)
+            {
+                std::error_code Status;
+                if(It->is_regular_file(Status) && Has_Audio_Extension(It->path()) && Path_Is_Inside(Root_Path, It->path()))
+                    Music_State.Library.push_back({Read_Music_Title(It->path()), Relative_Path_Text(Root_Path, It->path())});
+                It.increment(Error);
+                if(Error) break;
+            }
+            std::sort(Music_State.Library.begin(), Music_State.Library.end(), [](const auto &A, const auto &B) { return A.File < B.File; });
+            Music_State.Library_Ready = !Error;
+        }
+        ImGui::SeparatorText(Command.Text.c_str());
+        ImGui::TextUnformatted("Drag a song into the playlist. Subfolders are included.");
+        if(ImGui::Button("Rescan music")) Music_State.Library_Ready = false;
+        ImGui::Text("%d songs", static_cast<int>(Music_State.Library.size()));
+        if(ImGui::BeginListBox("##Library", ImVec2(-1, std::max(180.0f, ImGui::GetContentRegionAvail().y - 12))))
+        {
+            for(const auto &Song : Music_State.Library)
+            {
+                ImGui::PushID(Song.File.c_str());
+                if(ImGui::Selectable((Song.Title + "  [" + Song.File + "]").c_str(), State.Selected_Path == Song.File))
+                {
+                    State.Selected_Path = Song.File;
+                    Music_State.Selected_Title = Song.Title;
+                    State.Changed = true;
+                    Run_GUI_Digital_Function(Command.Name);
+                }
+                if(ImGui::BeginDragDropSource())
+                {
+                    const std::string Payload = Song.Title + "\n" + Song.File;
+                    ImGui::SetDragDropPayload("MUSIC_FILE", Payload.c_str(), Payload.size() + 1);
+                    ImGui::TextUnformatted(Song.Title.c_str());
+                    ImGui::EndDragDropSource();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndListBox();
+        }
+        ImGui::PopID();
+        return;
+    }
     fs::path Start_Path = Picker_Start_Path(State);
     fs::path Current_Path = Picker_Current_Path(State);
     if(!Path_Is_Inside(Root_Path, Current_Path))
@@ -2132,7 +2347,8 @@ bool Save_Playlist_File(const std::string &File_Path, const std::vector<Playlist
         std::replace(Title.begin(), Title.end(), '"', '\'');
         Output << "\"" << Title << "\" " << Normalize_GUI_Path(Item.File) << "\n";
     }
-    return true;
+    Output.flush();
+    return static_cast<bool>(Output);
 }
 
 void Draw_Playlist(const GUI_Command &Command)
@@ -2178,6 +2394,10 @@ void Draw_Playlist(const GUI_Command &Command)
         {
             ImGui::PushID(static_cast<int>(Index));
             const Playlist_Item &Item = State.Items[Index];
+            // Give removal its own hit area before the full-width selectable.
+            if(ImGui::SmallButton("X##Remove"))
+                Remove_Index = static_cast<int>(Index);
+            ImGui::SameLine();
             std::string Label = std::to_string(static_cast<int>(Index + 1)) + ". " + Item.Title;
             ImGui::Selectable(Label.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick);
             if(ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID))
@@ -2216,17 +2436,21 @@ void Draw_Playlist(const GUI_Command &Command)
                 ImGui::EndDragDropTarget();
             }
 
-            ImGui::SameLine();
-            std::string Remove_Label = "X##Remove_" + std::to_string(static_cast<int>(Index));
-            if(ImGui::SmallButton(Remove_Label.c_str()))
-            {
-                Remove_Index = static_cast<int>(Index);
-            }
             ImGui::PopID();
         }
 
+        ImGui::Selectable("Drop songs here to append##Append", false, 0, ImVec2(0, 40));
         if(ImGui::BeginDragDropTarget())
         {
+            if(const ImGuiPayload *Payload = ImGui::AcceptDragDropPayload(Playlist_Payload.c_str()))
+            {
+                const int Source_Index = *static_cast<const int *>(Payload->Data);
+                if(Source_Index >= 0 && Source_Index < static_cast<int>(State.Items.size()))
+                {
+                    Move_From = Source_Index;
+                    Move_To = static_cast<int>(State.Items.size()) - 1;
+                }
+            }
             if(const ImGuiPayload *Payload = ImGui::AcceptDragDropPayload("MUSIC_FILE"))
             {
                 const char *Data = static_cast<const char *>(Payload->Data);
@@ -2255,10 +2479,6 @@ void Draw_Playlist(const GUI_Command &Command)
     {
         Playlist_Item Moving = State.Items[Move_From];
         State.Items.erase(State.Items.begin() + Move_From);
-        if(Move_From < Move_To)
-        {
-            --Move_To;
-        }
         State.Items.insert(State.Items.begin() + Move_To, Moving);
         Changed = true;
         Save_Needed = true;
@@ -2303,11 +2523,21 @@ void Run_GUI_Digital_Function(const std::string &Name)
     }
 }
 
+void Run_Window_Function(const std::string &Name, bool Opening)
+{
+    const auto Found=GUI_Window_Functions.find(Name);
+    if(Found==GUI_Window_Functions.end()) return;
+    const std::string Function=Opening ? Found->second.Open : Found->second.Close;
+    if(Run_Function_Callback && !Function.empty() && Function!="None") Run_Function_Callback(Function);
+}
+
 void Draw_GUI(Window_State &Window)
 {
     if(!Ensure_ImGui(Window)) return;
 
     bool In_Window = false;
+    bool Window_Contents = true;
+    bool Constrain_Combo_Width = false;
     std::vector<bool> Group_Stack;
     std::vector<bool> Tree_Stack;
     std::vector<bool> Tab_Bar_Stack;
@@ -2326,7 +2556,9 @@ void Draw_GUI(Window_State &Window)
         return true;
     };
 
-    for(const GUI_Command &Command : GUI_Commands)
+    for(auto &Item : Viewport_Inputs) Item.second=Viewport_Input{};
+    const auto Commands = GUI_Commands;
+    for(const GUI_Command &Command : Commands)
     {
         if(Command.Kind == "Begin")
         {
@@ -2334,10 +2566,35 @@ void Draw_GUI(Window_State &Window)
             {
                 ImGui::End();
             }
-            ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_Once);
-            ImGui::SetNextWindowSize(ImVec2(420.0f, 240.0f), ImGuiCond_Once);
-            ImGui::Begin(Command.Name.c_str());
-            In_Window = true;
+            if(!GUI_Editor_Mode) {
+                ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_Once);
+                ImGui::SetNextWindowSize(ImVec2(420.0f, 240.0f), ImGuiCond_Once);
+            }
+            if(GUI_Editor_Mode && (Command.Name == "Playlist Editor" || Command.Name == "Music Library") && !ImGui::FindWindowByName(Command.Name.c_str()))
+            {
+                // New components also join editor layouts saved before they existed.
+                const char *Host = Command.Name == "Playlist Editor" ? "Editor Controls" : "Editing View";
+                if(auto *Window = ImGui::FindWindowByName(Host); Window && Window->DockId)
+                    ImGui::SetNextWindowDockID(Window->DockId, ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowSize(ImVec2(540, 650), ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowPos(ImVec2(Command.Name == "Playlist Editor" ? 600.0f : 30.0f, 30), ImGuiCond_FirstUseEver);
+            }
+            bool Open=!GUI_Window_Closed[Command.Name];
+            Window_Contents=false;
+            In_Window=false;
+            if(Open) {
+                Window_Contents=ImGui::Begin(Command.Name.c_str(),&Open);
+                In_Window=true;
+                if(!Open) {
+                    GUI_Window_Closed[Command.Name]=true;
+                    Window_Contents=false;
+                    Run_Window_Function(Command.Name,false);
+                }
+            } else ImGui::GetCurrentContext()->NextWindowData.ClearFlags();
+        }
+        else if(Command.Kind == "Next_Window_Scroll")
+        {
+            ImGui::SetNextWindowScroll(ImVec2(0.0f,float(Command.Value)));
         }
         else if(Command.Kind == "Begin_Fullscreen")
         {
@@ -2353,8 +2610,13 @@ void Draw_GUI(Window_State &Window)
                                    | ImGuiWindowFlags_NoMove
                                    | ImGuiWindowFlags_NoResize
                                    | ImGuiWindowFlags_NoBringToFrontOnFocus;
-            ImGui::Begin(Command.Name.c_str(), nullptr, Flags);
-            In_Window = true;
+            bool Open=!GUI_Window_Closed[Command.Name];
+            In_Window=false;Window_Contents=false;
+            if(Open) {
+                Window_Contents=ImGui::Begin(Command.Name.c_str(),&Open,Flags);
+                In_Window=true;
+                if(!Open) { GUI_Window_Closed[Command.Name]=true;Window_Contents=false;Run_Window_Function(Command.Name,false); }
+            } else ImGui::GetCurrentContext()->NextWindowData.ClearFlags();
         }
         else if(Command.Kind == "End_Window")
         {
@@ -2364,6 +2626,7 @@ void Draw_GUI(Window_State &Window)
                 In_Window = false;
             }
         }
+        else if(!Window_Contents) { continue; }
         else if(Command.Kind == "Tab_Bar_Begin")
         {
             Ensure_GUI_Window(In_Window);
@@ -2417,6 +2680,140 @@ void Draw_GUI(Window_State &Window)
         {
             Ensure_GUI_Window(In_Window);
             ImGui::LabelText(Command.Name.c_str(), "%s", Command.Text.c_str());
+        }
+        else if(Command.Kind == "Editor_Viewport")
+        {
+            Ensure_GUI_Window(In_Window);
+            auto &Input=Viewport_Inputs[Command.Name]; Input=Viewport_Input{};
+            const float W=float(Command.Image_W), H=float(Command.Image_H);
+            if(W>0 && H>0 && Window.Editor_Texture) {
+                const ImVec2 Available=ImGui::GetContentRegionAvail();
+                const float Scale=std::min(Available.x/W,Available.y/H);
+                if(Scale>0) {
+                    const ImVec2 Size(W*Scale,H*Scale);
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX()+(Available.x-Size.x)*0.5f);
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY()+(Available.y-Size.y)*0.5f);
+                    const ImVec2 Origin=ImGui::GetCursorScreenPos();
+                    Input.Origin_X=int(Origin.x); Input.Origin_Y=int(Origin.y);
+                    Input.Width=int(Size.x); Input.Height=int(Size.y);
+                    ImGui::PushID(Command.Name.c_str());
+                    ImGui::InvisibleButton("Canvas",Size,ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight|ImGuiButtonFlags_MouseButtonMiddle);
+                    const ImVec2 UV0(float(Command.Image_X)/1400.0f,1.0f-float(Command.Image_Y)/800.0f);
+                    const ImVec2 UV1(float(Command.Image_X+Command.Image_W)/1400.0f,1.0f-float(Command.Image_Y+Command.Image_H)/800.0f);
+                    ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(Window.Editor_Texture),Origin,ImVec2(Origin.x+Size.x,Origin.y+Size.y),UV0,UV1);
+                    if(ImGui::IsItemHovered()) {
+                        const auto &IO=ImGui::GetIO();
+                        Input.Hovered=1;
+                        Input.X=std::clamp(int((IO.MousePos.x-Origin.x)/Scale),0,Command.Image_W-1);
+                        Input.Y=std::clamp(int((IO.MousePos.y-Origin.y)/Scale),0,Command.Image_H-1);
+                        Input.Left=ImGui::IsMouseDown(ImGuiMouseButton_Left);
+                        Input.Right=ImGui::IsMouseDown(ImGuiMouseButton_Right);
+                        Input.Middle=ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+                        Input.Wheel=int(IO.MouseWheel);
+                    }
+                    auto Grid=Viewport_Grids.find(Command.Name);
+                    if(Grid!=Viewport_Grids.end() && Grid->second.Columns>0 && Grid->second.Rows>0) {
+                        const auto Mouse=ImGui::GetIO().MousePos;
+                        const int Column=int((Mouse.x-Origin.x)/Size.x*Grid->second.Columns);
+                        const int Row=int((Mouse.y-Origin.y)/Size.y*Grid->second.Rows);
+                        const bool Inside=Mouse.x>=Origin.x && Mouse.y>=Origin.y && Mouse.x<Origin.x+Size.x && Mouse.y<Origin.y+Size.y;
+                        if(Inside && ImGui::IsMouseClicked(0)) Grid->second.Source=Row*Grid->second.Columns+Column;
+                        const std::string Payload="EDITOR_MAP_"+Command.Name;
+                        if(ImGui::BeginDragDropSource()) {
+                            ImGui::SetDragDropPayload(Payload.c_str(),&Grid->second.Source,sizeof(int));
+                            ImGui::TextUnformatted("Move tile map");
+                            ImGui::EndDragDropSource();
+                        }
+                        if(ImGui::BeginDragDropTargetCustom(ImRect(Origin,ImVec2(Origin.x+Size.x,Origin.y+Size.y)),ImGui::GetID("MapDrop"))) {
+                            if(const auto *Drop=ImGui::AcceptDragDropPayload(Payload.c_str()); Drop && Inside && Drop->DataSize==sizeof(int)) {
+                                Input.Drop_Cell=Row*Grid->second.Columns+Column;
+                                Input.Drop_Source=*static_cast<const int*>(Drop->Data);
+                            }
+                            ImGui::EndDragDropTarget();
+                        }
+                    }
+                    ImGui::PopID();
+                }
+            }
+        }
+        else if(Command.Kind == "Map_Preview")
+        {
+            Ensure_GUI_Window(In_Window);
+            ImGui::PushID(Command.Name.c_str());
+            const float Side=std::max(1.0f,std::min(float(Command.Image_Size),ImGui::GetContentRegionAvail().x));
+            const ImVec2 Origin=ImGui::GetCursorScreenPos();
+            auto &Preview=Viewport_Inputs[Command.Name];
+            Preview.Origin_X=int(Origin.x);Preview.Origin_Y=int(Origin.y);Preview.Width=int(Side);Preview.Height=int(Side);
+            ImGui::InvisibleButton("Preview",ImVec2(Side,Side));
+            const ImVec2 UV0(float(Command.Image_X)/1400,1-float(Command.Image_Y)/800);
+            const ImVec2 UV1(float(Command.Image_X+Command.Image_W)/1400,1-float(Command.Image_Y+Command.Image_H)/800);
+            ImGui::GetWindowDrawList()->AddImage(static_cast<ImTextureID>(Window.Editor_Texture),Origin,ImVec2(Origin.x+Side,Origin.y+Side),UV0,UV1);
+            if(ImGui::BeginDragDropSource()) {
+                const int Source=-1;
+                const std::string Payload="EDITOR_MAP_"+Command.Value_Text;
+                ImGui::SetDragDropPayload(Payload.c_str(),&Source,sizeof(Source));
+                ImGui::TextUnformatted("Place saved tile map");
+                ImGui::EndDragDropSource();
+            }
+            ImGui::PopID();
+        }
+        else if(Command.Kind == "Image_Blend")
+        {
+            Ensure_GUI_Window(In_Window);
+            const ImVec2 Origin = ImGui::GetCursorScreenPos();
+            const ImVec2 Avail = ImGui::GetContentRegionAvail();
+            const ImVec2 Size(std::max(1.0f,Avail.x), std::max(1.0f,Avail.y));
+            const ImVec2 End(Origin.x+Size.x,Origin.y+Size.y);
+            auto *Draw = ImGui::GetWindowDrawList();
+            Draw->AddRectFilled(Origin,End,IM_COL32(0,0,0,255));
+            auto Image = [&](const std::string &File,float Alpha){
+                auto Found=Textures.find("Screen:"+Normalize_Path(File));
+                if(Found!=Textures.end() && Alpha>0)
+                    Draw->AddImage(static_cast<ImTextureID>(Found->second.Texture),Origin,End,
+                        ImVec2(0,0),ImVec2(1,1),IM_COL32(255,255,255,int(255*Alpha)));
+            };
+            Image(Command.Value_Text,1.0f);
+            Image(Command.Extra_Text,Command.Float_Value);
+            ImGui::Dummy(Size);
+        }
+        else if(Command.Kind == "Image")
+        {
+            Ensure_GUI_Window(In_Window);
+            const float Size = static_cast<float>(Command.Image_Size);
+            ImGui::PushID(Command.Name.c_str());
+            const ImVec2 Origin = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton("Preview", ImVec2(Size, Size));
+            auto *Draw = ImGui::GetWindowDrawList();
+            for(int Y = 0; Y < Command.Image_Size; Y += 8)
+                for(int X = 0; X < Command.Image_Size; X += 8)
+                    Draw->AddRectFilled(ImVec2(Origin.x+X,Origin.y+Y),
+                        ImVec2(Origin.x+std::min(X+8,Command.Image_Size),Origin.y+std::min(Y+8,Command.Image_Size)),
+                        ((X/8+Y/8)%2) ? IM_COL32(100,100,100,255) : IM_COL32(160,160,160,255));
+            const std::string File = Normalize_Path(Graphics_Path + "Sprites/" + Command.Value_Text);
+            const std::string Key = "Animation:" + File;
+            auto Found = Textures.find(Key);
+            if(Found == Textures.end()) {
+                Texture_State Sheet; Sheet.File = File;
+                Sheet.Texture = Load_GL_Texture_File(File, &Sheet.Width, &Sheet.Height);
+                if(Sheet.Texture) Found = Textures.emplace(Key, std::move(Sheet)).first;
+            }
+            if(Found != Textures.end()) {
+                const auto &Sheet = Found->second;
+                const int FW = Command.Image_X, FH = Command.Image_Y;
+                const int Frame = Command.Image_W, Span = Command.Image_H;
+                if(FW > 0 && FH > 0 && FW <= Sheet.Width && FH <= Sheet.Height && Frame >= 0 && Span > 0) {
+                    const int Columns = Sheet.Width / FW;
+                    const int Rows = Sheet.Height / FH;
+                    const int Column = Frame % Columns, Row = Frame / Columns;
+                    if(Row < Rows && Span <= Columns-Column) {
+                        const ImVec2 UV0(float(Column*FW)/Sheet.Width, float(Row*FH)/Sheet.Height);
+                        const ImVec2 UV1(float((Column+Span)*FW)/Sheet.Width, float((Row+1)*FH)/Sheet.Height);
+                        Draw->AddImage(static_cast<ImTextureID>(Sheet.Texture), Origin, ImVec2(Origin.x+Size,Origin.y+Size), UV0, UV1);
+                    }
+                }
+            }
+            Draw->AddRect(Origin, ImVec2(Origin.x+Size,Origin.y+Size), IM_COL32(220,220,220,255));
+            ImGui::PopID();
         }
         else if(Command.Kind == "Separator")
         {
@@ -2581,12 +2978,30 @@ void Draw_GUI(Window_State &Window)
             std::vector<char> Buffer(Buffer_Size, '\0');
             std::snprintf(Buffer.data(), Buffer.size(), "%s", Existing.c_str());
             ImVec2 Size(static_cast<float>(Command.Min), static_cast<float>(Command.Max));
-            if(ImGui::InputTextMultiline(Command.Text.c_str(), Buffer.data(), Buffer.size(), Size))
+            ImGuiInputTextFlags Flags = Command.Value == 1 ? ImGuiInputTextFlags_AllowTabInput : 0;
+            Flags |= ImGuiInputTextFlags_CallbackResize;
+            auto Resize = [](ImGuiInputTextCallbackData *Data)->int {
+                if(Data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+                    auto *Buffer = static_cast<std::vector<char>*>(Data->UserData);
+                    Buffer->resize(static_cast<size_t>(Data->BufTextLen)+1);
+                    Data->Buf=Buffer->data();
+                }
+                return 0;
+            };
+            auto Style=Editor_Text_Styles.find(Command.Name);
+            const bool Styled=Command.Value==1 && Style!=Editor_Text_Styles.end();
+            if(Styled)
+            {
+                ImGui::PushFont(Style->second.Font?Style->second.Font:ImGui::GetIO().FontDefault);
+                ImGui::PushStyleColor(ImGuiCol_Text,IM_COL32(Style->second.R,Style->second.G,Style->second.B,255));
+            }
+            if(ImGui::InputTextMultiline(Command.Text.c_str(), Buffer.data(), Buffer.size(), Size, Flags, Resize, &Buffer))
             {
                 GUI_Text_Values[Command.Name] = Buffer.data();
                 GUI_Text_Changed_Values[Command.Name] = true;
                 Run_GUI_Digital_Function(Command.Name);
             }
+            if(Styled) { ImGui::PopStyleColor();ImGui::PopFont(); }
         }
         else if(Command.Kind == "Input_Int")
         {
@@ -2636,6 +3051,13 @@ void Draw_GUI(Window_State &Window)
                 Run_GUI_Function(Command.Name, Value);
             }
         }
+        else if(Command.Kind == "Item_Width")
+        {
+            Ensure_GUI_Window(In_Window);
+            const float Width=Command.Value<0 ? std::max(32.0f,ImGui::GetContentRegionAvail().x+Command.Value) : float(Command.Value);
+            ImGui::SetNextItemWidth(Width);
+            Constrain_Combo_Width=true;
+        }
         else if(Command.Kind == "Combo")
         {
             Ensure_GUI_Window(In_Window);
@@ -2646,6 +3068,11 @@ void Draw_GUI(Window_State &Window)
                 GUI_Selection_Text_Values[Command.Name] = Items[Value];
             }
             const char *Preview = (Value >= 0 && static_cast<size_t>(Value) < Items.size()) ? Items[Value].c_str() : "";
+            if(Constrain_Combo_Width) {
+                const float Width=ImGui::CalcItemWidth();
+                ImGui::SetNextWindowSizeConstraints(ImVec2(Width,0.0f),ImVec2(Width,FLT_MAX));
+                Constrain_Combo_Width=false;
+            }
             if(ImGui::BeginCombo(Command.Text.c_str(), Preview))
             {
                 for(size_t Index = 0; Index < Items.size(); ++Index)
@@ -2976,6 +3403,7 @@ extern "C" void Destructor()
     {
         ImGui_ImplOpenGL2_Shutdown();
         ImGui_ImplSDL2_Shutdown();
+        Editor_Text_Styles.clear();Editor_Fonts_Dirty=false;
         ImGui::DestroyContext();
         ImGui_Ready = false;
     }
@@ -2993,6 +3421,9 @@ extern "C" void Destructor()
     GUI_File_Pickers.clear();
     GUI_Music_Pickers.clear();
     GUI_Playlists.clear();
+    GUI_Window_Closed.clear();
+    GUI_Window_Functions.clear();
+    Viewport_Grids.clear();
     Music_Title_Cache.clear();
 
     for(auto &Item : Windows)
@@ -3091,6 +3522,7 @@ extern "C" void Add_Window(std::string Name, std::string Title, int Width, int H
 
 extern "C" void Add_Full_Screen_Window(std::string Name, int Monitor)
 {
+    if(!Ensure_SDL()) return;
     SDL_DisplayMode Mode;
     if(SDL_GetCurrentDisplayMode(Monitor, &Mode) != 0)
     {
@@ -3099,7 +3531,8 @@ extern "C" void Add_Full_Screen_Window(std::string Name, int Monitor)
         return;
     }
 
-    Add_Window(Name, "Appeal", Mode.w, Mode.h);
+    // SDL remembers this geometry when Alt+Enter returns to windowed mode.
+    Add_Window(Name, "Appeal", std::min(1280, Mode.w * 3 / 4), std::min(800, Mode.h * 3 / 4));
     Window_State *State = Find_Window(Name);
     if(State != nullptr)
     {
@@ -3118,6 +3551,20 @@ extern "C" void Add_Full_Screen_Window(std::string Name, int Monitor)
             State->Custom_Viewport = false;
         }
     }
+}
+
+extern "C" bool Toggle_Fullscreen(std::string Name)
+{
+    Window_State *State = Find_Window(Name);
+    if(!State || !State->Window) return false;
+    Uint32 Flags = SDL_GetWindowFlags(State->Window);
+    Uint32 Mode = (Flags & SDL_WINDOW_FULLSCREEN) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP;
+    if(SDL_SetWindowFullscreen(State->Window, Mode) != 0)
+    {
+        if(DEBUG) std::cout << "SDL fullscreen toggle failed: " << SDL_GetError() << std::endl;
+        return false;
+    }
+    return true;
 }
 
 extern "C" void Set_Window_Title(std::string Name, std::string Title)
@@ -3139,6 +3586,7 @@ extern "C" void Delete_Window(std::string Name)
         }
         ImGui_ImplOpenGL2_Shutdown();
         ImGui_ImplSDL2_Shutdown();
+        Editor_Text_Styles.clear();Editor_Fonts_Dirty=false;
         ImGui::DestroyContext();
         ImGui_Ready = false;
     }
@@ -3357,6 +3805,39 @@ extern "C" void Load_Shader(std::string Name, std::string File)
     Shaders[Name] = Shader_Path + File;
 }
 
+// Video frames use the same named texture registry as file-loaded textures.
+extern "C" bool Video_Upload(const char *Name,int Width,int Height,int Stride,const unsigned char *Pixels)
+{
+    if(!Name || !*Name || !Pixels || Width<=0 || Height<=0 || Width>8192 || Height>8192 || Stride<Width*4 || Stride%4!=0) return false;
+    auto *Window=Render_Window();if(!Window || !Window->GL_Context) return false;
+    SDL_GL_MakeCurrent(Window->Window,Window->GL_Context);
+    auto &Texture=Textures[Name];
+    if(!Texture.Texture) glGenTextures(1,&Texture.Texture);
+    glBindTexture(GL_TEXTURE_2D,Texture.Texture);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    GLint Alignment=4,Row_Length=0;glGetIntegerv(GL_UNPACK_ALIGNMENT,&Alignment);glGetIntegerv(GL_UNPACK_ROW_LENGTH,&Row_Length);
+    glPixelStorei(GL_UNPACK_ALIGNMENT,1);glPixelStorei(GL_UNPACK_ROW_LENGTH,Stride/4);
+    if(Texture.Width!=Width || Texture.Height!=Height) glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,Width,Height,0,GL_RGBA,GL_UNSIGNED_BYTE,Pixels);
+    else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,Width,Height,GL_RGBA,GL_UNSIGNED_BYTE,Pixels);
+    glPixelStorei(GL_UNPACK_ALIGNMENT,Alignment);glPixelStorei(GL_UNPACK_ROW_LENGTH,Row_Length);
+    Texture.Width=Width;Texture.Height=Height;return true;
+}
+extern "C" void Video_Draw(const char *Name,int X,int Y,int Width,int Height)
+{
+    if(!Name || Width<=0 || Height<=0) return;
+    auto &Asset=Assets[std::string("VideoDraw.")+Name];Asset.Texture=Name;Asset.Pixel_Rect=true;
+    Asset.Pixel_Width=Width;Asset.Pixel_Height=Height;Asset.Paste(X,Y,0);Asset.Draw_Order=100000;
+}
+extern "C" void Video_Release(const char *Name)
+{
+    if(!Name)return;
+    Assets.erase(std::string("VideoDraw.")+Name);
+    auto It=Textures.find(Name);if(It!=Textures.end()){Destroy_Texture(It->second);Textures.erase(It);}
+}
+
 extern "C" void Load_Texture(std::string Name, std::string File)
 {
     if(!Ensure_SDL()) return;
@@ -3525,8 +4006,24 @@ extern "C" void Rotate(std::string Name, float Turn, float Tilt, float Pitch)
     Asset.Yaw = Turn;
     Asset.Roll = Tilt;
 }
+extern "C" void Set_Draw_Order(std::string Name, int Order)
+{
+    Assets[Name].Draw_Order = Order;
+}
+
+extern "C" void Paste_Rect(std::string Name,float Left,float Top,float Right,float Bottom)
+{
+    auto &Asset=Assets[Name];
+    const int X=int(std::floor(Left)),Y=int(std::floor(Top));
+    Asset.Pixel_Rect=true;
+    Asset.Pixel_Width=std::max(0,int(std::floor(Right))-X);
+    Asset.Pixel_Height=std::max(0,int(std::floor(Bottom))-Y);
+    Asset.Paste(X,Y,0);
+}
+
 extern "C" void Paste(std::string Name, int X, int Y, int Z)
 {
+    Assets[Name].Pixel_Rect=false;
     Assets[Name].Paste(X, Y, Z);
 }
 
@@ -3610,6 +4107,133 @@ extern "C" void Draw_Rect(std::string Name, float X, float Y, float W, float H, 
     }};
 }
 
+extern "C" void Set_GUI_Editor_Mode(bool Enabled)
+{
+    if(!Enabled && GUI_Editor_Mode && ImGui_Ready) {
+        ImGui::SaveIniSettingsToDisk(Editor_Ini_Path.c_str());
+        ImGui::GetIO().IniFilename="imgui.ini";
+    }
+    GUI_Editor_Mode=Enabled;
+    Editor_Layout_Checked=false; Editor_Last_Focus.clear();
+    if(Enabled && ImGui_Ready) {
+        fs::create_directories(Graphics_Path+"GUI");
+        Editor_Ini_Path=Graphics_Path+"GUI/Editor_Layout.ini";
+        ImGui::GetIO().IniFilename=Editor_Ini_Path.c_str();
+        ImGui::ClearIniSettings();
+        std::ifstream Layout_File(Editor_Ini_Path,std::ios::binary);
+        std::string Layout((std::istreambuf_iterator<char>(Layout_File)),{});
+        const std::string Old="[Window][Tile Editor Controls]", New="[Window][Editor Controls]";
+        size_t Position=0;
+        while((Position=Layout.find(Old,Position))!=std::string::npos) { Layout.replace(Position,Old.size(),New); Position+=New.size(); }
+        if(!Layout.empty()) ImGui::LoadIniSettingsFromMemory(Layout.data(),Layout.size());
+    }
+}
+extern "C" void GUI_Reset_Editor_Layout()
+{
+    Editor_Reset_Layout=true;
+    for(auto &Entry:GUI_Window_Closed) {
+        const bool Was_Closed=Entry.second;Entry.second=false;
+        if(Was_Closed) Run_Window_Function(Entry.first,true);
+    }
+}
+extern "C" void GUI_Begin_Frame() { GUI_Commands.clear(); }
+extern "C" void GUI_Set_Window_Open(std::string Name,bool Open)
+{
+    GUI_Window_Closed[Name]=!Open;
+}
+extern "C" void GUI_Set_Window_Functions(std::string Name,std::string Close,std::string Open)
+{
+    GUI_Window_Functions[Name]={Close,Open};
+}
+extern "C" void GUI_Begin_Window(std::string Name)
+{
+    if(GUI_Editor_Mode && Name=="Tile Editor Controls") Name="Editor Controls";
+    GUI_Commands.push_back({"Begin",Name,Name});
+}
+extern "C" void GUI_Editor_Viewport(std::string Name,int X,int Y,int W,int H)
+{
+    GUI_Command Command; Command.Kind="Editor_Viewport"; Command.Name=Name;
+    Command.Image_X=X; Command.Image_Y=Y; Command.Image_W=W; Command.Image_H=H;
+    if(X<0 || Y<0 || W<=0 || H<=0 || W>1400-X || H>800-Y) return;
+    GUI_Commands.push_back(std::move(Command));
+}
+extern "C" void GUI_Viewport_Grid(std::string Name,int Columns,int Rows)
+{
+    auto &Grid=Viewport_Grids[Name];Grid.Columns=Columns;Grid.Rows=Rows;
+}
+extern "C" void GUI_Map_Preview(std::string Name,std::string Target,int X,int Y,int W,int H,int Size)
+{
+    if(X<0 || Y<0 || W<=0 || H<=0 || X+W>1400 || Y+H>800 || Size<=0) return;
+    GUI_Command Command;Command.Kind="Map_Preview";Command.Name=Name;Command.Value_Text=Target;
+    Command.Image_X=X;Command.Image_Y=Y;Command.Image_W=W;Command.Image_H=H;Command.Image_Size=Size;
+    GUI_Commands.push_back(std::move(Command));
+}
+extern "C" int GUI_Viewport_Value(std::string Name,std::string Field)
+{
+    const auto &V=Viewport_Inputs[Name];
+    if(Field=="Drop_Cell") return V.Drop_Cell;
+    if(Field=="Drop_Source") return V.Drop_Source;
+    if(Field=="X") return V.X;
+    if(Field=="Y") return V.Y;
+    if(Field=="Left") return V.Left;
+    if(Field=="Right") return V.Right;
+    if(Field=="Middle") return V.Middle;
+    if(Field=="Wheel") return V.Wheel;
+    if(Field=="Hovered") return V.Hovered;
+    if(Field=="Origin_X") return V.Origin_X;
+    if(Field=="Origin_Y") return V.Origin_Y;
+    if(Field=="Width") return V.Width;
+    if(Field=="Height") return V.Height;
+    return 0;
+}
+
+// Analyze source pixels independently of a window or GL texture.
+struct Sprite_Source_Info {
+    fs::file_time_type Modified;
+    int Width=0, Height=0;
+    std::vector<unsigned char> Alpha;
+};
+std::map<std::string,Sprite_Source_Info> Sprite_Source_Cache;
+extern "C" std::string Sprite_Info(std::string File,int FW,int FH,int Frame,int Span,std::string Field)
+{
+    const fs::path Path=fs::path(Graphics_Path)/"Sprites"/File;
+    std::error_code Error;
+    if(!fs::is_regular_file(Path,Error)) return Field=="Opaque" ? "-1" : "";
+    if(Field=="Folder") {
+        auto Parent=fs::path(File).parent_path().lexically_normal().generic_string();
+        return Parent.empty() ? "Sprites" : "Sprites/"+Parent;
+    }
+    if(Field!="Opaque" && Field!="Width" && Field!="Height") return "-1";
+    if(!Ensure_SDL()) return "-1";
+    const auto Modified=fs::last_write_time(Path,Error);
+    if(Error) return "-1";
+    const std::string Key=Path.lexically_normal().string();
+    auto Found=Sprite_Source_Cache.find(Key);
+    if(Found==Sprite_Source_Cache.end() || Found->second.Modified!=Modified) {
+        SDL_Surface *Loaded=IMG_Load(Key.c_str());
+        if(!Loaded) return "-1";
+        SDL_Surface *RGBA=SDL_ConvertSurfaceFormat(Loaded,SDL_PIXELFORMAT_RGBA32,0);
+        SDL_FreeSurface(Loaded);
+        if(!RGBA) return "-1";
+        Sprite_Source_Info Info; Info.Modified=Modified; Info.Width=RGBA->w; Info.Height=RGBA->h;
+        Info.Alpha.resize(size_t(Info.Width)*Info.Height);
+        for(int Y=0;Y<Info.Height;++Y) for(int X=0;X<Info.Width;++X)
+            Info.Alpha[size_t(Y)*Info.Width+X]=static_cast<unsigned char*>(RGBA->pixels)[Y*RGBA->pitch+X*4+3];
+        SDL_FreeSurface(RGBA);
+        Found=Sprite_Source_Cache.insert_or_assign(Key,std::move(Info)).first;
+    }
+    const auto &Info=Found->second;
+    if(Field=="Width") return std::to_string(Info.Width);
+    if(Field=="Height") return std::to_string(Info.Height);
+    if(FW<=0 || FH<=0 || Frame<0 || Span<=0) return "-1";
+    if(FW>Info.Width || FH>Info.Height) return "-1";
+    const int Columns=Info.Width/FW, Row=Frame/Columns, Column=Frame%Columns;
+    if(Row>=Info.Height/FH || Span>Columns-Column) return "-1";
+    for(int Y=Row*FH;Y<(Row+1)*FH;++Y) for(int X=Column*FW;X<(Column+Span)*FW;++X)
+        if(Info.Alpha[size_t(Y)*Info.Width+X]!=255) return "0";
+    return "1";
+}
+
 extern "C" void GUI_Begin(std::string Name)
 {
     GUI_Commands.clear();
@@ -3620,6 +4244,43 @@ extern "C" void GUI_Begin_Fullscreen(std::string Name)
 {
     GUI_Commands.clear();
     GUI_Commands.push_back({"Begin_Fullscreen", Name, Name});
+}
+
+extern "C" void GUI_Image(std::string Name, std::string File, int X, int Y, int W, int H, int Size)
+{
+    if(Size <= 0 || Size > 4096) return;
+    GUI_Command Command; Command.Kind = "Image"; Command.Name = Name; Command.Value_Text = File;
+    Command.Image_X = X; Command.Image_Y = Y; Command.Image_W = W; Command.Image_H = H; Command.Image_Size = Size;
+    GUI_Commands.push_back(std::move(Command));
+}
+
+extern "C" double Milliseconds() { return static_cast<double>(SDL_GetTicks64()); }
+
+extern "C" bool GUI_Image_Blend(std::string Name, std::string First, std::string Second, float Blend)
+{
+    bool Ready=true;
+    for(const auto &File : {First,Second})
+    {
+        if(File.empty()) { Ready=false; continue; }
+        const std::string Path=Normalize_Path(File), Key="Screen:"+Path;
+        if(Textures.find(Key)==Textures.end())
+        {
+            Texture_State Sheet;Sheet.File=Path;
+            Sheet.Texture=Load_GL_Texture_File(Path,&Sheet.Width,&Sheet.Height);
+            if(Sheet.Texture) Textures.emplace(Key,std::move(Sheet));
+            else Ready=false;
+        }
+    }
+    GUI_Command Command;Command.Kind="Image_Blend";Command.Name=Name;
+    Command.Value_Text=First;Command.Extra_Text=Second;Command.Float_Value=std::clamp(Blend,0.0f,1.0f);
+    GUI_Commands.push_back(std::move(Command));
+    return Ready;
+}
+extern "C" void GUI_Set_Selection_Value(std::string Name, int Value)
+{
+    GUI_Selection_Values[Name] = Value;
+    GUI_Selection_Text_Values.erase(Name);
+    GUI_Selection_Changed_Values[Name] = false;
 }
 
 extern "C" void GUI_End_Window()
@@ -3650,6 +4311,19 @@ extern "C" void GUI_Separator()
 extern "C" void GUI_Separator_Text(std::string Text)
 {
     GUI_Commands.push_back({"Separator_Text", "", Text});
+}
+
+extern "C" void GUI_Set_Next_Window_Scroll(int Y)
+{
+    GUI_Command Command; Command.Kind="Next_Window_Scroll"; Command.Value=Y;
+    GUI_Commands.push_back(std::move(Command));
+}
+extern "C" void GUI_Set_Slider_Int_Value(std::string Name,int Value) { GUI_Slider_Values[Name]=Value; }
+
+extern "C" void GUI_Set_Next_Item_Width(int Width)
+{
+    GUI_Command Command; Command.Kind="Item_Width"; Command.Value=Width;
+    GUI_Commands.push_back(std::move(Command));
 }
 
 extern "C" void GUI_Same_Line()
@@ -3833,6 +4507,30 @@ extern "C" void GUI_Input_Text_Multiline(std::string Name, std::string Text, std
     GUI_Commands.push_back(Command);
 }
 
+extern "C" bool GUI_Text_Editor_Style(std::string Name,std::string File,int Size,int R,int G,int B)
+{
+    if(!ImGui_Ready || Size<8 || Size>72 || R<0 || R>255 || G<0 || G>255 || B<0 || B>255) return false;
+    if(!File.empty())
+    {
+        if(!fs::path(File).is_absolute() && !fs::exists(File)) File=Font_Path+File;
+        TTF_Font *Check=TTF_Ready?TTF_OpenFont(File.c_str(),Size):nullptr;
+        if(!Check) return false;
+        TTF_CloseFont(Check);
+    }
+    auto &Style=Editor_Text_Styles[Name];
+    if(!Style.Font || Style.File!=File || Style.Size!=Size) Editor_Fonts_Dirty=true;
+    Style.File=File;Style.Size=Size;Style.R=R;Style.G=G;Style.B=B;
+    return true;
+}
+
+extern "C" void GUI_Text_Editor(std::string Name,std::string Text,std::string Value)
+{
+    if(GUI_Text_Values.find(Name)==GUI_Text_Values.end()) GUI_Text_Values[Name]=Value;
+    GUI_Command Command;Command.Kind="Input_Text_Multiline";Command.Name=Name;
+    Command.Text="##"+Text;Command.Min=-1;Command.Max=-1;Command.Value=1;
+    GUI_Commands.push_back(std::move(Command));
+}
+
 extern "C" void GUI_Set_Text_Value(std::string Name, std::string Value)
 {
     GUI_Text_Values[Name] = Value;
@@ -3971,6 +4669,17 @@ extern "C" void GUI_File_Picker_Set_Start(std::string Name, std::string Start)
     GUI_File_Picker_State &State = GUI_File_Pickers[Name];
     std::string Root = State.Initialized ? State.Root : "Resources";
     Ensure_File_Picker_State(State, Root, Start);
+}
+
+extern "C" void GUI_Music_Picker_Recursive(std::string Name, bool Enabled)
+{
+    GUI_Music_Pickers[Name].Recursive = Enabled;
+}
+
+extern "C" bool GUI_Playlist_Save(std::string Name)
+{
+    const auto Found = GUI_Playlists.find(Name);
+    return Found != GUI_Playlists.end() && Save_Playlist_File(Found->second.File_Path, Found->second.Items);
 }
 
 extern "C" void GUI_Music_Picker(std::string Name, std::string Text, std::string Root, std::string Start)
@@ -4290,6 +4999,13 @@ extern "C" void Render()
             }
         }
 
+        const int Editor_Window_W=State.Width, Editor_Window_H=State.Height;
+        const int Editor_View_X=State.View_X, Editor_View_Y=State.View_Y, Editor_View_W=State.View_W, Editor_View_H=State.View_H;
+        if(GUI_Editor_Mode) {
+            Ensure_Editor_Target(State);
+            State.Width=1400; State.Height=800;
+            State.View_X=0; State.View_Y=0; State.View_W=1400; State.View_H=800;
+        }
         glClearColor(State.Clear_Color.r / 255.0f, State.Clear_Color.g / 255.0f, State.Clear_Color.b / 255.0f, State.Clear_Color.a / 255.0f);
         glClearDepth(1.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -4310,11 +5026,17 @@ extern "C" void Render()
         glLightfv(GL_LIGHT0, GL_DIFFUSE, Diffuse);
         glLightfv(GL_LIGHT0, GL_POSITION, Position);
         glEnable(GL_LIGHT0);
-        Begin_ImGui_Frame(State);
+        if(!GUI_Editor_Mode) Begin_ImGui_Frame(State);
 
-        for(auto &Asset_Item : Assets)
+        // Keep the previous name order for ties; explicit layers draw bottom to top.
+        std::vector<Asset_State*> Ordered_Assets;
+        Ordered_Assets.reserve(Assets.size());
+        for(auto &Item : Assets) Ordered_Assets.push_back(&Item.second);
+        std::stable_sort(Ordered_Assets.begin(), Ordered_Assets.end(),
+            [](const Asset_State *A, const Asset_State *B) { return A->Draw_Order < B->Draw_Order; });
+        for(auto *Asset_Pointer : Ordered_Assets)
         {
-            Asset_State &Asset = Asset_Item.second;
+            Asset_State &Asset = *Asset_Pointer;
             const Bananas::Animation_Frame *Frame = nullptr;
             if(Asset.Animation_Player) {
                 if(!Asset.Pasted) continue;
@@ -4322,7 +5044,7 @@ extern "C" void Render()
                 Frame = Asset.Paste();
             }
             auto Texture_It = Textures.find(Frame ? Frame->Graphic : Asset.Texture);
-            if(Texture_It != Textures.end() && Texture_It->second.Texture != 0)
+            if(Asset.Mesh.empty() && Texture_It != Textures.end() && Texture_It->second.Texture != 0)
             {
                 Set_2D_Projection(State);
                 glDisable(GL_LIGHTING);
@@ -4330,8 +5052,8 @@ extern "C" void Render()
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D, Texture_It->second.Texture);
                 glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-                float Width = (Frame ? Frame->Width : Texture_It->second.Width) * Asset.Scale_X;
-                float Height = (Frame ? Frame->Height : Texture_It->second.Height) * Asset.Scale_Y;
+                float Width = Asset.Pixel_Rect ? float(Asset.Pixel_Width) : (Frame ? Frame->Width : Texture_It->second.Width) * Asset.Scale_X;
+                float Height = Asset.Pixel_Rect ? float(Asset.Pixel_Height) : (Frame ? Frame->Height : Texture_It->second.Height) * Asset.Scale_Y;
                 float X = Asset.X;
                 float Y = Asset.Y;
                 glPushMatrix();
@@ -4379,7 +5101,15 @@ extern "C" void Render()
             Draw_Text_Command(State, Command);
         }
 
-        if(GUI_Visible)
+        if(GUI_Editor_Mode) {
+            Editor_Bind_FBO(GL_FRAMEBUFFER,0);
+            State.Width=Editor_Window_W; State.Height=Editor_Window_H;
+            State.View_X=Editor_View_X; State.View_Y=Editor_View_Y; State.View_W=Editor_View_W; State.View_H=Editor_View_H;
+            glViewport(0,0,State.Width,State.Height);
+            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+            Begin_ImGui_Frame(State);
+        }
+        if(GUI_Visible && GUI_Input_Enabled())
         {
             Draw_GUI(State);
         }
@@ -4401,14 +5131,31 @@ extern "C" void Update()
     {
         if(ImGui_Ready)
         {
-            ImGui_ImplSDL2_ProcessEvent(&Event);
+            Apply_GUI_Input_Focus();
+            if(GUI_Input_Enabled()) ImGui_ImplSDL2_ProcessEvent(&Event);
         }
 
         if(Event.type == SDL_QUIT)
         {
             Close_All = true;
         }
-        else if(Event.type == SDL_KEYDOWN && Event.key.keysym.sym == SDLK_ESCAPE)
+        else if(Event.type == SDL_KEYDOWN && !Event.key.repeat &&
+                (Event.key.keysym.sym == SDLK_RETURN || Event.key.keysym.sym == SDLK_KP_ENTER) &&
+                (Event.key.keysym.mod & KMOD_ALT))
+        {
+            // Handle the window shortcut independently of GUI/game input focus.
+            for(auto &Item : Windows)
+            {
+                SDL_Window *Window = Item.second.Window;
+                if(Window && SDL_GetWindowID(Window) == Event.key.windowID)
+                {
+                    Toggle_Fullscreen(Item.first);
+                    break;
+                }
+            }
+        }
+        else if(Event.type == SDL_KEYDOWN && Event.key.keysym.sym == SDLK_ESCAPE &&
+                std::string(SDL_GetHint("APPEAL_INPUT_FOCUS") ? SDL_GetHint("APPEAL_INPUT_FOCUS") : "Game") != "GUI")
         {
             Close_All = true;
         }
