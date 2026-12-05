@@ -1,4 +1,7 @@
-#include "../../src/Animations.h"
+#include <string>
+#include <cstdlib>
+static std::string Appeal_Default_Resources() { const char *p=std::getenv("APPEAL_RESOURCE_FOLDER");return p&&*p?p:"./Resources"; }
+#include "../../../../Modules/Appeal_Module_Graphics/src/Animations.h"
 #include <chrono>
 #include "imgui_internal.h"
 #include <stdexcept>
@@ -227,15 +230,15 @@ struct GUI_Playlist_State
     bool Loaded = false;
 };
 
-std::string Resources = "./Resources";
-std::string Graphics_Path = "./Resources/Graphics/";
-std::string Icon_Path = "./Resources/Graphics/Icons/";
-std::string Texture_Path = "./Resources/Graphics/Textures/";
-std::string Font_Path = "./Resources/Graphics/Fonts/";
-std::string Shader_Path = "./Resources/Graphics/Shaders/";
-std::string Mesh_Path = "./Resources/Graphics/Meshes/";
-std::string Material_Path = "./Resources/Graphics/Materials/";
-std::string GUI_Path = "./Resources/Graphics/GUI/";
+std::string Resources = (Appeal_Default_Resources()+"");
+std::string Graphics_Path = (Appeal_Default_Resources()+"/Graphics/");
+std::string Icon_Path = (Appeal_Default_Resources()+"/Graphics/Icons/");
+std::string Texture_Path = (Appeal_Default_Resources()+"/Graphics/Textures/");
+std::string Font_Path = (Appeal_Default_Resources()+"/Graphics/Fonts/");
+std::string Shader_Path = (Appeal_Default_Resources()+"/Graphics/Shaders/");
+std::string Mesh_Path = (Appeal_Default_Resources()+"/Graphics/Meshes/");
+std::string Material_Path = (Appeal_Default_Resources()+"/Graphics/Materials/");
+std::string GUI_Path = (Appeal_Default_Resources()+"/Graphics/GUI/");
 
 std::map<std::string, Window_State> Windows;
 std::map<std::string, Asset_State> Assets;
@@ -300,8 +303,9 @@ std::string Editor_Ini_Path;
 std::string Editor_Last_Focus;
 struct Viewport_Grid { int Columns=0, Rows=0, Source=-1; };
 std::map<std::string, Viewport_Grid> Viewport_Grids;
-struct Viewport_Input { int Drop_Cell=-1, Drop_Source=-2; int X=-1, Y=-1, Left=0, Right=0, Middle=0, Wheel=0, Hovered=0, Origin_X=0, Origin_Y=0, Width=0, Height=0; };
+struct Viewport_Input { int Drop_Cell=-1, Drop_Source=-2; int Z=-1,Yaw=45,Pitch=35,Orbit=0; int Held=0; int X=-1, Y=-1, Left=0, Right=0, Middle=0, Wheel=0, Hovered=0, Origin_X=0, Origin_Y=0, Width=0, Height=0; };
 std::map<std::string, Viewport_Input> Viewport_Inputs;
+#include "Editor_Voxels.h"
 PFNGLGENFRAMEBUFFERSPROC Editor_Gen_FBO = nullptr;
 PFNGLBINDFRAMEBUFFERPROC Editor_Bind_FBO = nullptr;
 PFNGLFRAMEBUFFERTEXTURE2DPROC Editor_Attach_Texture = nullptr;
@@ -611,6 +615,18 @@ Window_State *Find_Window(std::string Name)
 bool Window_Exists(std::string Name)
 {
     return Windows.find(Name) != Windows.end();
+}
+
+extern "C" int Window_Size(std::string Name, std::string Field)
+{
+    auto It = Windows.find(Name);
+    if(It == Windows.end() || !It->second.Window) return 0;
+    int W=0,H=0;
+    if(Field=="Pixel_Width" || Field=="Pixel_Height") SDL_GL_GetDrawableSize(It->second.Window,&W,&H);
+    else SDL_GetWindowSize(It->second.Window,&W,&H);
+    if(Field=="Width" || Field=="Pixel_Width") return W;
+    if(Field=="Height" || Field=="Pixel_Height") return H;
+    return 0;
 }
 
 extern "C" bool Window_Open(std::string Name)
@@ -1371,6 +1387,11 @@ void Begin_ImGui_Frame(Window_State &Window)
                 ImGuiID Center=Dock, Left=0, Right=0;
                 ImGui::DockBuilderSplitNode(Center,ImGuiDir_Left,0.15f,&Left,&Center);
                 ImGui::DockBuilderSplitNode(Center,ImGuiDir_Right,0.34f,&Right,&Center);
+                if(std::any_of(GUI_Commands.begin(),GUI_Commands.end(),[](const GUI_Command &C){return C.Kind=="Begin" && C.Name=="Tile Palette";})) {
+                    ImGuiID Palette=0;
+                    ImGui::DockBuilderSplitNode(Center,ImGuiDir_Down,0.36f,&Palette,&Center);
+                    ImGui::DockBuilderDockWindow("Tile Palette",Palette);
+                }
                 ImGui::DockBuilderDockWindow("Components",Left);
                 ImGui::DockBuilderDockWindow("Editing View",Center);
                 ImGui::DockBuilderDockWindow("Editor Controls",Right);
@@ -1727,7 +1748,7 @@ void Set_File_Picker_Current(GUI_File_Picker_State &State, const fs::path &Path)
         Candidate = Root_Path;
     }
 
-    State.Current = Relative_Path_Text(Root_Path.parent_path(), Candidate);
+    State.Current = Candidate.generic_string();
     if(State.Current == ".")
     {
         State.Current = Normalize_GUI_Path(State.Root.empty() ? "Resources" : State.Root);
@@ -1943,7 +1964,7 @@ void Draw_File_Picker(const GUI_Command &Command)
     ImGui::BeginDisabled(!Can_Open_Selected);
     if(ImGui::SmallButton("Open"))
     {
-        Set_File_Picker_Current(State, Resolve_Resource_Path(State.Selected_Path));
+        Set_File_Picker_Current(State, Picker_Start_Path(State)/State.Selected_Relative);
         Current_Path = Picker_Current_Path(State);
         Run_GUI_Digital_Function(Command.Name);
     }
@@ -1964,7 +1985,7 @@ void Draw_File_Picker(const GUI_Command &Command)
     try
     {
         std::error_code Iterator_Error;
-        for(const fs::directory_entry &Item : fs::directory_iterator(Current_Path, Iterator_Error))
+        for(const fs::directory_entry &Item : fs::directory_iterator(Current_Path, fs::directory_options::skip_permission_denied, Iterator_Error))
         {
             std::error_code Status_Error;
             Entry New_Entry;
@@ -2144,7 +2165,7 @@ void Draw_Music_Picker(const GUI_Command &Command)
     ImGui::BeginDisabled(!Can_Open_Selected);
     if(ImGui::SmallButton("Open"))
     {
-        Set_File_Picker_Current(State, Resolve_Resource_Path(State.Selected_Path));
+        Set_File_Picker_Current(State, Picker_Start_Path(State)/State.Selected_Relative);
         Current_Path = Picker_Current_Path(State);
         Music_State.Selected_Title.clear();
         Run_GUI_Digital_Function(Command.Name);
@@ -2170,7 +2191,7 @@ void Draw_Music_Picker(const GUI_Command &Command)
     try
     {
         std::error_code Iterator_Error;
-        for(const fs::directory_entry &Item : fs::directory_iterator(Current_Path, Iterator_Error))
+        for(const fs::directory_entry &Item : fs::directory_iterator(Current_Path, fs::directory_options::skip_permission_denied, Iterator_Error))
         {
             std::error_code Status_Error;
             Entry New_Entry;
@@ -2531,6 +2552,10 @@ void Run_Window_Function(const std::string &Name, bool Opening)
     if(Run_Function_Callback && !Function.empty() && Function!="None") Run_Function_Callback(Function);
 }
 
+#include "Tile_Palette.h"
+#include <cstdlib>
+
+
 void Draw_GUI(Window_State &Window)
 {
     if(!Ensure_ImGui(Window)) return;
@@ -2578,6 +2603,17 @@ void Draw_GUI(Window_State &Window)
                     ImGui::SetNextWindowDockID(Window->DockId, ImGuiCond_FirstUseEver);
                 ImGui::SetNextWindowSize(ImVec2(540, 650), ImGuiCond_FirstUseEver);
                 ImGui::SetNextWindowPos(ImVec2(Command.Name == "Playlist Editor" ? 600.0f : 30.0f, 30), ImGuiCond_FirstUseEver);
+            }
+            if(GUI_Editor_Mode && Command.Name=="Tile Palette" && !ImGui::FindWindowByName("Tile Palette") && !ImGui::FindWindowSettingsByID(ImHashStr("Tile Palette"))) {
+                if(auto *Host=ImGui::FindWindowByName("Editing View");Host && Host->DockId) {
+                    ImGuiID bottom=0,top=0;
+                    ImGui::DockBuilderSplitNode(Host->DockId,ImGuiDir_Down,0.36f,&bottom,&top);
+                    ImGui::DockBuilderDockWindow("Editing View",top);
+                    ImGui::DockBuilderDockWindow("Tile Palette",bottom);
+                    ImGui::DockBuilderFinish(Host->DockId);
+                    ImGui::SetNextWindowDockID(bottom,ImGuiCond_FirstUseEver);
+                }
+                ImGui::SetNextWindowSize(ImVec2(620,320),ImGuiCond_FirstUseEver);
             }
             bool Open=!GUI_Window_Closed[Command.Name];
             Window_Contents=false;
@@ -2685,6 +2721,7 @@ void Draw_GUI(Window_State &Window)
         {
             Ensure_GUI_Window(In_Window);
             auto &Input=Viewport_Inputs[Command.Name]; Input=Viewport_Input{};
+            Input.Held=ImGui::IsMouseDown(0)||ImGui::IsMouseDown(1)||ImGui::IsMouseDown(2);
             const float W=float(Command.Image_W), H=float(Command.Image_H);
             if(W>0 && H>0 && Window.Editor_Texture) {
                 const ImVec2 Available=ImGui::GetContentRegionAvail();
@@ -2757,6 +2794,11 @@ void Draw_GUI(Window_State &Window)
             }
             ImGui::PopID();
         }
+        else if(Command.Kind == "Voxel_Viewport")
+        {
+            Ensure_GUI_Window(In_Window);
+            Draw_Editor_Voxels(Command,Viewport_Inputs[Command.Name]);
+        }
         else if(Command.Kind == "Image_Blend")
         {
             Ensure_GUI_Window(In_Window);
@@ -2775,6 +2817,11 @@ void Draw_GUI(Window_State &Window)
             Image(Command.Value_Text,1.0f);
             Image(Command.Extra_Text,Command.Float_Value);
             ImGui::Dummy(Size);
+        }
+        else if(Command.Kind == "Tile_Palette")
+        {
+            Ensure_GUI_Window(In_Window);
+            Draw_Tile_Palette(Command,Viewport_Inputs[Command.Name]);
         }
         else if(Command.Kind == "Image")
         {
@@ -4171,6 +4218,11 @@ extern "C" void GUI_Map_Preview(std::string Name,std::string Target,int X,int Y,
 extern "C" int GUI_Viewport_Value(std::string Name,std::string Field)
 {
     const auto &V=Viewport_Inputs[Name];
+    if(Field=="Held")return V.Held;
+    if(Field=="Orbit")return V.Orbit;
+    if(Field=="Z")return V.Z;
+    if(Field=="Yaw")return V.Yaw;
+    if(Field=="Pitch")return V.Pitch;
     if(Field=="Drop_Cell") return V.Drop_Cell;
     if(Field=="Drop_Source") return V.Drop_Source;
     if(Field=="X") return V.X;
@@ -4203,7 +4255,7 @@ extern "C" std::string Sprite_Info(std::string File,int FW,int FH,int Frame,int 
         auto Parent=fs::path(File).parent_path().lexically_normal().generic_string();
         return Parent.empty() ? "Sprites" : "Sprites/"+Parent;
     }
-    if(Field!="Opaque" && Field!="Width" && Field!="Height") return "-1";
+    if(Field!="Opaque" && Field!="Empty" && Field!="Width" && Field!="Height") return "-1";
     if(!Ensure_SDL()) return "-1";
     const auto Modified=fs::last_write_time(Path,Error);
     if(Error) return "-1";
@@ -4229,6 +4281,11 @@ extern "C" std::string Sprite_Info(std::string File,int FW,int FH,int Frame,int 
     if(FW>Info.Width || FH>Info.Height) return "-1";
     const int Columns=Info.Width/FW, Row=Frame/Columns, Column=Frame%Columns;
     if(Row>=Info.Height/FH || Span>Columns-Column) return "-1";
+    if(Field=="Empty") {
+        for(int Y=Row*FH;Y<(Row+1)*FH;++Y)for(int X=Column*FW;X<(Column+Span)*FW;++X)
+            if(Info.Alpha[size_t(Y)*Info.Width+X]!=0)return "0";
+        return "1";
+    }
     for(int Y=Row*FH;Y<(Row+1)*FH;++Y) for(int X=Column*FW;X<(Column+Span)*FW;++X)
         if(Info.Alpha[size_t(Y)*Info.Width+X]!=255) return "0";
     return "1";
@@ -4246,6 +4303,13 @@ extern "C" void GUI_Begin_Fullscreen(std::string Name)
     GUI_Commands.push_back({"Begin_Fullscreen", Name, Name});
 }
 
+extern "C" void GUI_Tile_Palette(std::string Name,std::string Entries,int Size,bool Sheet,std::string Left,std::string Right)
+{
+    GUI_Command C;C.Kind="Tile_Palette";C.Name=Name;C.Value_Text=Entries;
+    C.Image_Size=std::clamp(Size,24,128);C.Value=Sheet?1:0;C.Text=Left;C.Extra_Text=Right;
+    GUI_Commands.push_back(std::move(C));
+}
+
 extern "C" void GUI_Image(std::string Name, std::string File, int X, int Y, int W, int H, int Size)
 {
     if(Size <= 0 || Size > 4096) return;
@@ -4258,6 +4322,8 @@ extern "C" double Milliseconds() { return static_cast<double>(SDL_GetTicks64());
 
 extern "C" bool GUI_Image_Blend(std::string Name, std::string First, std::string Second, float Blend)
 {
+    if(!First.empty()&&!fs::path(First).is_absolute())First=(fs::path(Resources)/First).generic_string();
+    if(!Second.empty()&&!fs::path(Second).is_absolute())Second=(fs::path(Resources)/Second).generic_string();
     bool Ready=true;
     for(const auto &File : {First,Second})
     {
@@ -5198,4 +5264,12 @@ extern "C" void Wait_Until_Close(std::string Name)
         Render();
         Update();
     }
+}
+
+extern "C" void GUI_Voxel_Viewport(std::string Name,std::string Cells,int Columns,int Rows,int Layers,int Slice,int Yaw,int Pitch,int Zoom)
+{
+    GUI_Command C;C.Kind="Voxel_Viewport";C.Name=Name;C.Value_Text=Cells;
+    C.Min=std::clamp(Columns,1,256);C.Max=std::clamp(Rows,1,256);C.Value=std::clamp(Layers,1,256);
+    C.Image_X=std::clamp(Slice,0,C.Value-1);C.Image_Y=Yaw;C.Image_W=std::clamp(Pitch,10,85);C.Image_H=std::clamp(Zoom,100,800);
+    GUI_Commands.push_back(std::move(C));
 }
