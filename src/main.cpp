@@ -2556,6 +2556,8 @@ void Run_Window_Function(const std::string &Name, bool Opening)
 #include <cstdlib>
 
 
+#include "../../../../Modules/Appeal_Module_Graphics/src/Storyboard_UI.h"
+
 void Draw_GUI(Window_State &Window)
 {
     if(!Ensure_ImGui(Window)) return;
@@ -2701,6 +2703,11 @@ void Draw_GUI(Window_State &Window)
         else if(!Context_Open())
         {
             continue;
+        }
+        else if(Command.Kind == "Storyboard")
+        {
+            Ensure_GUI_Window(In_Window);
+            Storyboard_UI::Render(Command.Name);
         }
         else if(Command.Kind == "Text")
         {
